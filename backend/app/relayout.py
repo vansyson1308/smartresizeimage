@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import dataclasses
 import logging
 import os
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +61,7 @@ class ReLayoutEngine:
     ) -> None:
         self.stack_layout = StackLayoutEngine()
         self._mask_cache: tuple[Any, list[LayoutResult], Any] | None = None
+        self._reflow_for_layout: dict[str, Any] = {}
         # A classifier may be shared across engines so the (optional) CLIP
         # model is loaded once per process rather than once per job.
         self.classifier = classifier or SemanticClassifier(use_ai=use_ai)
@@ -200,6 +204,15 @@ class ReLayoutEngine:
             layout_results = self._fit_layout_to_safe_rect(layout_results, safe_rect)
         self._maybe_export_layout_debug(layout_results, target_size)
 
+        with self._reflowed_text():
+            result = self._compose_layout(layout_results, target_size)
+        self._note_reflow(result)
+        return result
+
+    def _compose_layout(
+        self, layout_results: list[LayoutResult], target_size: tuple[int, int]
+    ) -> CompositionResult:
+        """Compose one size from a finished layout (baseline, candidate, gates)."""
         # Deterministic baseline (fallback target)
         deterministic_result = self.compositor.compose(
             self.elements,
@@ -283,6 +296,32 @@ class ReLayoutEngine:
 
 
 
+    @contextlib.contextmanager
+    def _reflowed_text(self) -> Iterator[None]:
+        """Draw re-wrapped text images (from the stack layout) for this size only."""
+        reflowed = self._reflow_for_layout
+        if not reflowed:
+            yield
+            return
+        original = self.elements
+        self.elements = [
+            dataclasses.replace(e, image=reflowed[e.id].image) if e.id in reflowed else e
+            for e in original
+        ]
+        self._mask_cache = None
+        try:
+            yield
+        finally:
+            self.elements = original
+            self._mask_cache = None
+
+    def _note_reflow(self, result: CompositionResult) -> None:
+        if self._reflow_for_layout:
+            result.metadata["reflow"] = {
+                k: {"lines": r.lines, "line_frac": round(r.line_frac, 4)}
+                for k, r in self._reflow_for_layout.items()
+            }
+
     def _layout_masks(
         self, layout_results: list[LayoutResult], target_size: tuple[int, int]
     ) -> Any:
@@ -302,9 +341,11 @@ class ReLayoutEngine:
 
     def _calculate_layout(self, target_size: tuple[int, int]) -> list[LayoutResult]:
         """Pick the layout engine: role-aware stack layout for layered designs."""
+        self._reflow_for_layout = {}
         if Config.LAYOUT_ENGINE == "stack":
             results = self.stack_layout.calculate(self.elements, self.source_size, target_size)
             if results is not None:
+                self._reflow_for_layout = dict(self.stack_layout.last_reflow)
                 debug = self.stack_layout.last_debug
                 self.layout_engine.last_layout_debug = {
                     "engine": "stack",
@@ -482,14 +523,18 @@ class ReLayoutEngine:
             layout_results = self._fit_layout_to_safe_rect(layout_results, safe_rect)
         self._maybe_export_layout_debug(layout_results, target_size)
 
-        return run_target_first_redesign(
-            elements=self.elements,
+        with self._reflowed_text():
+            elements = self.elements
+        result = run_target_first_redesign(
+            elements=elements,
             layout_results=layout_results,
             source_size=self.source_size,
             target_size=target_size,
             manual_anchors=manual_anchors,
             safe_rect=safe_rect,
         )
+        self._note_reflow(result)
+        return result
 
     def batch_relayout(
         self,

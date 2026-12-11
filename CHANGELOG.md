@@ -11,6 +11,14 @@ All notable changes to this project are documented here. Versions follow SemVer.
 - README hero: a complex mascot master (PawMart "Mega Sale 10.10") shown next to its 16
   resized outputs (IAB, Meta, Pinterest, LinkedIn, X, Facebook cover).
 - `backend/tools/capture_studio.mjs` regenerates the studio screenshot with Playwright.
+- Raster text reflow (`app/layout/raster_reflow.py`): in narrow sizes the stack layout
+  re-wraps a one-line headline, sub-headline or body layer onto 2-3 lines, cutting at the
+  word gaps of the rasterised type (a line may end with, but never start with, a "·" or "|"
+  separator, and a break right after one is preferred). A variant is kept only when its
+  letters get at least 20% taller, nothing extra is dropped, the hero and other copy keep
+  90% of their size and the type hierarchy of the master is preserved. Re-wrapped layers
+  are listed in `StackLayoutDebug.reflowed`, `result.metadata["reflow"]` and
+  `qa.reflowed_text`; the small-text QA check judges them by the height of one line.
 
 ### Changed
 - Stack layout: stickers designed onto the hero (e.g. a "-50%" roundel) stay attached to
