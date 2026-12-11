@@ -14,6 +14,11 @@ only ever scaled uniformly, never stretched. When a size is too small for
 everything to stay legible, the least important elements are dropped one by
 one (body copy, then sub-copy, secondary visuals, logo, hero). The headline
 and CTA are never dropped.
+
+In vertical and landscape layouts a one-line text layer that is pinned by
+the width of its column (a long headline in a 160x600 skyscraper) is
+re-wrapped onto two or three lines (see ``raster_reflow``) when that makes
+its letters clearly bigger without shrinking the hero or the other copy.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from ..constants import BACKGROUND_ROLES
 from ..enums import ElementRole
 from ..models import BoundingBox, DesignElement, LayoutResult
 from .profiles import LayoutProfile, pick_profile
+from .raster_reflow import Reflow, reflow
 
 _COPY_ROLES = (
     ElementRole.HEADLINE,
@@ -57,6 +63,10 @@ _DROP_ORDER = {
     ElementRole.LOGO: 4,
 }
 _MAX_UPSCALE = 2.5  # beyond this raster layers look soft
+_REFLOW_ROLES = (ElementRole.HEADLINE, ElementRole.SUBHEADLINE, ElementRole.BODY_TEXT)
+_REFLOW_MIN_GAIN = 1.2  # reflow only when the letters get at least 20% taller
+_REFLOW_KEEP = 0.9  # ...and the hero and other copy keep at least 90% of their size
+_REFLOW_RANK = 1.05  # a reflowed line may not outgrow the biggest copy beyond the master's ratio
 
 
 @dataclass
@@ -68,6 +78,7 @@ class _Item:
     cap_h: float = 1.0  # max height as a fraction of the region height
     children: list[_Item] = field(default_factory=list)  # composite copy block (strips)
     child_gap: float = 0.0
+    line_frac: float = 1.0  # height of one text line / item height (reflowed text)
 
     @property
     def role(self) -> ElementRole:
@@ -83,6 +94,7 @@ class StackLayoutDebug:
     mode: str
     dropped: list[str]
     scale: float
+    reflowed: dict[str, int] = field(default_factory=dict)  # element id -> lines
 
 
 def _natural_size(elem: DesignElement) -> tuple[float, float]:
@@ -120,6 +132,11 @@ class StackLayoutEngine:
     def __init__(self) -> None:
         self.last_debug: StackLayoutDebug | None = None
         self._profile: LayoutProfile = pick_profile(1, 1)
+        # Text images re-wrapped for the last ``calculate`` call; the
+        # compositor must draw these in place of the element images.
+        self.last_reflow: dict[str, Reflow] = {}
+        self._override: dict[str, Reflow] = {}
+        self._reflow_cache: dict[tuple[str, int, int, str], Reflow | None] = {}
 
     # ------------------------------------------------------------------ public
     def calculate(
@@ -146,9 +163,48 @@ class StackLayoutEngine:
         ratio = tw / th
         mode = "strip" if ratio >= 2.8 else "landscape" if ratio >= 1.3 else "vertical"
 
+        self._override = {}
+        boxes, dropped, roles = self._run(roles, mode, source_size, tw, th)
+        if mode != "strip":
+            boxes, dropped, roles = self._try_reflow(
+                roles, mode, source_size, tw, th, (boxes, dropped, roles)
+            )
+        self.last_reflow = dict(self._override)
+
+        self._place_attached(roles, boxes, target_size, dropped)
+        self._place_secondary(roles, boxes, source_size, target_size, dropped)
+
+        results: list[LayoutResult] = []
+        for e in elements:
+            if e.role in BACKGROUND_ROLES:
+                results.append(LayoutResult(e.id, BoundingBox(0, 0, tw, th), 1.0, True))
+            elif e.id in boxes:
+                b = boxes[e.id]
+                w0, h0 = self._size(e)
+                results.append(LayoutResult(e.id, b, b.height / max(1.0, h0), True))
+            else:
+                results.append(LayoutResult(e.id, BoundingBox(0, 0, 1, 1), 0.0, False))
+        scale = max((r.scale_factor for r in results if r.visible and r.scale_factor), default=1)
+        self.last_debug = StackLayoutDebug(
+            mode=mode, dropped=dropped, scale=round(scale, 4),
+            reflowed={k: r.lines for k, r in self.last_reflow.items()},
+        )
+        return results
+
+    # ---------------------------------------------------------------- reflow
+    def _run(
+        self,
+        roles: dict[str, object],
+        mode: str,
+        source_size: tuple[int, int],
+        tw: int,
+        th: int,
+    ) -> tuple[dict[str, BoundingBox], list[str], dict[str, object]]:
+        """Lay out one mode, dropping the least important items until all fit."""
+        roles = {**roles, "copy": list(roles["copy"])}  # type: ignore[arg-type]
         dropped: list[str] = []
         boxes: dict[str, BoundingBox] = {}
-        for _ in range(len(foreground) + 1):
+        for _ in range(len(roles["copy"]) + 4):  # type: ignore[arg-type]
             if mode == "strip":
                 boxes, too_small = self._strip(roles, tw, th)
             elif mode == "landscape" and roles["hero"] is not None:
@@ -160,23 +216,93 @@ class StackLayoutEngine:
                 break
             dropped.append(victim.id)
             self._remove(roles, victim)
+        return boxes, dropped, roles
 
-        self._place_attached(roles, boxes, target_size, dropped)
-        self._place_secondary(roles, boxes, source_size, target_size, dropped)
+    def _glyph(self, e: DesignElement, boxes: dict[str, BoundingBox]) -> float:
+        b = boxes.get(e.id)
+        if b is None:
+            return 0.0
+        r = self._override.get(e.id)
+        return b.height * (r.line_frac if r is not None else 1.0)
 
-        results: list[LayoutResult] = []
-        for e in elements:
-            if e.role in BACKGROUND_ROLES:
-                results.append(LayoutResult(e.id, BoundingBox(0, 0, tw, th), 1.0, True))
-            elif e.id in boxes:
-                b = boxes[e.id]
-                w0, h0 = _natural_size(e)
-                results.append(LayoutResult(e.id, b, b.height / max(1.0, h0), True))
-            else:
-                results.append(LayoutResult(e.id, BoundingBox(0, 0, 1, 1), 0.0, False))
-        scale = max((r.scale_factor for r in results if r.visible and r.scale_factor), default=1)
-        self.last_debug = StackLayoutDebug(mode=mode, dropped=dropped, scale=round(scale, 4))
-        return results
+    @staticmethod
+    def _keeps_rank(
+        e: DesignElement, roles: dict[str, object], after: dict[str, float]
+    ) -> bool:
+        """The re-wrapped item keeps its place in the type hierarchy.
+
+        Re-wrapping a sub-headline in a wide banner would blow it up next to a
+        headline that cannot grow, so its letters may not get bigger relative
+        to the largest copy item than they were in the master.
+        """
+        copy = [x for x in roles["copy"] if x.id != e.id]  # type: ignore[union-attr]
+        if not copy:
+            return True
+        top = max(copy, key=lambda x: x.bbox.height)
+        if top.bbox.height <= e.bbox.height or after.get(top.id, 0.0) <= 0:
+            return True
+        master = e.bbox.height / top.bbox.height
+        return after.get(e.id, 0.0) / after[top.id] <= _REFLOW_RANK * master
+
+    def _variant(self, e: DesignElement, lines: int, align: str) -> Reflow | None:
+        key = (e.id, id(e.image), lines, align)
+        if key not in self._reflow_cache:
+            self._reflow_cache[key] = reflow(e.image, lines, align) if e.image else None
+        return self._reflow_cache[key]
+
+    def _try_reflow(
+        self,
+        roles: dict[str, object],
+        mode: str,
+        source_size: tuple[int, int],
+        tw: int,
+        th: int,
+        base: tuple[dict[str, BoundingBox], list[str], dict[str, object]],
+    ) -> tuple[dict[str, BoundingBox], list[str], dict[str, object]]:
+        """Greedily re-wrap text items that are pinned by their column width."""
+        align = "left" if mode == "landscape" and roles["hero"] is not None else "center"
+        candidates = sorted(
+            (e for e in roles["copy"] if e.role in _REFLOW_ROLES),  # type: ignore[union-attr]
+            key=lambda e: (_REFLOW_ROLES.index(e.role), e.bbox.y),
+        )
+        best = base
+        for e in candidates:
+            boxes, dropped, _ = best
+            if e.id not in boxes:
+                continue
+            before = {x.id: self._glyph(x, boxes) for x in roles["copy"]}  # type: ignore[union-attr]
+            hero = roles["hero"]
+            hero_h = boxes[hero.id].height if hero is not None and hero.id in boxes else 0  # type: ignore[union-attr]
+            winner = None
+            for lines in (2, 3):
+                variant = self._variant(e, lines, align)
+                if variant is None:
+                    continue
+                self._override[e.id] = variant
+                trial = self._run(roles, mode, source_size, tw, th)
+                t_boxes, t_dropped, _ = trial
+                after = {x.id: self._glyph(x, t_boxes) for x in roles["copy"]}  # type: ignore[union-attr]
+                t_hero = (
+                    t_boxes[hero.id].height  # type: ignore[union-attr]
+                    if hero is not None and hero.id in t_boxes else 0  # type: ignore[union-attr]
+                )
+                ok = (
+                    self._keeps_rank(e, roles, after)
+                    and len(t_dropped) <= len(dropped)
+                    and after.get(e.id, 0.0) >= _REFLOW_MIN_GAIN * before[e.id]
+                    and t_hero >= _REFLOW_KEEP * hero_h
+                    and all(
+                        after.get(k, 0.0) >= _REFLOW_KEEP * v
+                        for k, v in before.items() if k != e.id
+                    )
+                )
+                if ok and (winner is None or after[e.id] > winner[0]):
+                    winner = (after[e.id], variant, trial)
+                del self._override[e.id]
+            if winner is not None:
+                self._override[e.id] = winner[1]
+                best = winner[2]
+        return best
 
     # --------------------------------------------------------------- grouping
     @staticmethod
@@ -313,13 +439,20 @@ class StackLayoutEngine:
         region: tuple[float, float, int, int] | None = None,
     ) -> _Item:
         """Build an item; ``region`` = (rw, rh, tw, th) applies the profile's max sizes."""
-        w0, h0 = _natural_size(e)
+        w0, h0 = self._size(e)
         limit = self._profile.max_sizes.get(e.role)
         if limit is not None and region is not None:
             rw, rh, tw, th = region
             cap_w = min(cap_w, limit[0] * tw / max(1.0, rw))
             cap_h = min(cap_h, limit[1] * th / max(1.0, rh))
-        return _Item(e, w0, h0, cap_w=cap_w, cap_h=cap_h)
+        r = self._override.get(e.id)
+        return _Item(e, w0, h0, cap_w=cap_w, cap_h=cap_h, line_frac=r.line_frac if r else 1.0)
+
+    def _size(self, e: DesignElement) -> tuple[float, float]:
+        r = self._override.get(e.id)
+        if r is not None:
+            return float(r.image.width), float(r.image.height)
+        return _natural_size(e)
 
     def _vertical(
         self, roles: dict[str, object], tw: int, th: int
@@ -536,7 +669,7 @@ class StackLayoutEngine:
         for it in items:
             b = boxes.get(it.elem.id)
             need = _MIN_HEIGHT.get(it.role)
-            if b is None or need is None or b.height >= need:
+            if b is None or need is None or b.height * it.line_frac >= need:
                 continue
             cap = min(it.cap_w * rw / it.aspect, it.cap_h * rh)
             if b.height < cap - 1:

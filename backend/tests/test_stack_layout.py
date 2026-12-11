@@ -19,6 +19,10 @@ def _layout(sample_idx: int, size: tuple[int, int]):
     elements = sample.design_elements()
     engine = StackLayoutEngine()
     results = engine.calculate(elements, sample.image.size, size)
+    # Re-wrapped text is drawn from its reflowed image, at that image's aspect.
+    for e in elements:
+        if e.id in engine.last_reflow:
+            e.image = engine.last_reflow[e.id].image
     return elements, {r.element_id: r for r in results}, engine.last_debug
 
 

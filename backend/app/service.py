@@ -328,6 +328,7 @@ def evaluate_qa(
             )
 
     small_text = []
+    reflowed = result.metadata.get("reflow", {})
     for eid, role, box, scale in critical:
         if role not in _TEXT_ROLES:
             continue
@@ -336,9 +337,14 @@ def evaluate_qa(
         height = box[3] - box[1]
         if elem is not None and elem.layer_type == "type":
             height = int(elem.bbox.height * scale)
+        elif eid in reflowed:
+            # A re-wrapped raster line fills its box with several lines; judge one.
+            height = int(height * float(reflowed[eid].get("line_frac", 1.0)))
         if 0 < height < _MIN_TEXT_HEIGHT_PX:
             small_text.append(eid)
     qa["small_text"] = small_text
+    if reflowed:
+        qa["reflowed_text"] = {k: int(v.get("lines", 1)) for k, v in reflowed.items()}
     if small_text:
         warnings.append(
             f"Text may be illegible at {preset.width}x{preset.height} "

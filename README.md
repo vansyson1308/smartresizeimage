@@ -255,7 +255,7 @@ backend/app/
 
 - Không phải trình render Photoshop đầy đủ: một số layer effect (stroke, glow, gradient overlay) chưa tái tạo 100%.
 - Ảnh phẳng (PNG/JPG): bật **auto-layers** để tách phần tử. Auto-layers hoạt động tốt với banner thiết kế trên nền phẳng/gradient; với ảnh chụp full-bleed hoặc nền quá rối, hệ thống tự nhận biết và quay về content-aware fit (thu nhỏ + mở rộng nền).
-- Chữ là layer raster (không render lại font), nên ở size rất hẹp (160×600) một headline dài sẽ nhỏ; engine không tự xuống dòng chữ đã rasterize.
+- Chữ là layer raster (không render lại font). Ở size hẹp (160×600, 300×600, story 9:16) engine tự xuống dòng một dòng chữ dài (headline, sub-headline) tại khoảng trống giữa các từ, ưu tiên ngắt sau dấu phân cách như “·”, và chỉ làm khi chữ to lên rõ mà không lấn ảnh chính hay đảo thứ bậc chữ. Layer chữ nhiều dòng, chữ có gạch chân hay nét bay ngang qua các từ thì vẫn giữ nguyên nên có thể nhỏ.
 - Redesign (phase3) tối ưu cho banner **flat illustration**, không dành cho ảnh chụp.
 - AI (CLIP/LaMa) là tùy chọn; mặc định chạy hoàn toàn deterministic trên CPU.
 
